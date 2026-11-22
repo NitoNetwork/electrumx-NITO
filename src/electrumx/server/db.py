@@ -742,6 +742,31 @@ class DB:
                                 f'not found (reorg?), retrying...')
             await sleep(0.25)
 
+    async def history_page(self, hashX, *, cursor=None, limit=1000):
+        '''Return newest-first confirmed history with stable tx_num cursors.'''
+        def read_history_page():
+            tx_nums = list(self.history.get_txnums(hashX, None))
+            total = len(tx_nums)
+            if cursor is not None:
+                tx_nums = [tx_num for tx_num in tx_nums if tx_num < cursor]
+            tx_nums.reverse()
+            selected = tx_nums[:limit]
+            rows = []
+            for tx_num in selected:
+                tx_hash_height = self.fs_tx_hash(tx_num)
+                if tx_hash_height is None:
+                    return None
+                tx_hash, height = tx_hash_height
+                rows.append((tx_hash, height, tx_num))
+            return rows, total, len(tx_nums) > len(selected)
+
+        while True:
+            result = await run_in_thread(read_history_page)
+            if result is not None:
+                return result
+            self.logger.warning('history_page: tx hash not found (reorg?), retrying...')
+            await sleep(0.25)
+
     # -- Undo information
 
     def min_undo_height(self, max_height):
