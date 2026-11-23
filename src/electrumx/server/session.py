@@ -1273,14 +1273,19 @@ class ElectrumX(SessionBase):
 
     async def nito_scripthash_get_history_page(self, scripthash, cursor=None, limit=1000):
         '''Return an exact, bounded Nito address-history page.'''
-        if cursor is not None and (not isinstance(cursor, int) or cursor < 0):
+        if cursor is not None and (type(cursor) is not int or cursor < 0):
             raise RPCError(BAD_REQUEST, 'cursor must be a non-negative integer or null')
-        if not isinstance(limit, int) or limit < 1 or limit > 1000:
+        if type(limit) is not int or limit < 1 or limit > 1000:
             raise RPCError(BAD_REQUEST, 'limit must be between 1 and 1000')
         hashX = scripthash_to_hashX(scripthash)
-        rows, total, has_more = await self.session_mgr.db.history_page(
+        # Charge for scanning the history even if it changes during the request.
+        self.bump_cost(1.0)
+        page = await self.session_mgr.db.history_page(
             hashX, cursor=cursor, limit=limit)
-        self.bump_cost(0.25 + len(rows) / 50)
+        if page is None:
+            raise RPCError(BAD_REQUEST, 'history changed while reading page; retry')
+        rows, total, has_more = page
+        self.bump_cost(total / 10000 + len(rows) / 200)
         confirmed = [
             {'tx_hash': hash_to_hex_str(tx_hash), 'height': height, 'cursor': tx_num}
             for tx_hash, height, tx_num in rows
