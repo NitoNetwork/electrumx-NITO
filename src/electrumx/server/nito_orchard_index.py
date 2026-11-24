@@ -161,7 +161,7 @@ def write_private_index(storage, batch, blocks, delete_heights, target_height,
                     'height', 'block_hash', 'previous_block_hash',
                     'action_count', 'orchard_root')
             }))
-    elif (old_height == activation_height - 1
+    elif (0 <= old_height == activation_height - 1
           and old.get('block_hash') is None and target_height >= old_height):
         if not isinstance(base_hash, bytes) or len(base_hash) != 32:
             raise ValueError('Orchard activation checkpoint hash is required')

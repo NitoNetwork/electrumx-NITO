@@ -109,6 +109,23 @@ def test_empty_activation_checkpoint_needs_no_genesis_replay(tmp_path):
         assert not list(db.iterator(prefix=index.ACTION_PREFIX))
 
 
+def test_preinitialized_genesis_activation_has_no_checkpoint_hash(tmp_path):
+    path = str(tmp_path / 'db')
+    with plyvel.DB(path, create_if_missing=True) as db:
+        base = index.initialize_index(db, 0, None, 'regtest', GENESIS)
+        assert base['height'] == -1 and base['block_hash'] is None
+
+    with plyvel.DB(path, create_if_missing=False) as db:
+        write(db, [(0, bytes(32), []), (1, bytes([1]) * 32, [action(1, 1)])])
+        state = index.read_state(db)
+        assert state['height'] == 1 and state['action_count'] == 1
+        assert state['orchard_root'] == orchard().root([action(1, 1).cmx]).hex()
+        page = index.read_compact_range(db, 0, 2)
+        assert [block['height'] for block in page['blocks']] == [0, 1]
+        assert page['blocks'][0]['block_hash'] == GENESIS
+        assert page['next_height'] == 2
+
+
 def test_pending_activation_checkpoint_is_bound_without_replay(tmp_path):
     activation = 5
     base_hash = bytes([4]) * 32
