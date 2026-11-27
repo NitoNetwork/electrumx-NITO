@@ -1043,6 +1043,8 @@ class ElectrumX(SessionBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.subscribe_headers = False
+        self.orchard_subscribed = False
+        self.orchard_cursor = None
         self.connection.max_response_size = self.env.max_send
         self.hashX_subs = {}
         self.sv_seen = False
@@ -1124,6 +1126,12 @@ class ElectrumX(SessionBase):
         if height_changed and self.subscribe_headers:
             args = (await self.subscribe_headers_result(), )
             await self.send_notification('blockchain.headers.subscribe', args)
+
+        if self.orchard_subscribed:
+            cursor = self.mempool.orchard.cursor
+            if cursor != self.orchard_cursor:
+                self.orchard_cursor = cursor
+                await self.send_notification('blockchain.nito.private.v2.mempool.subscribe', (cursor,))
 
         touched = touched.intersection(self.hashX_subs)
         if touched or (height_changed and self.mempool_statuses):
@@ -1659,6 +1667,19 @@ class ElectrumX(SessionBase):
             self.bump_cost(cost)
             return hash_to_hex_str(tx_hash)
 
+    async def nito_mempool_subscribe(self):
+        self.bump_cost(0.3)
+        self.orchard_subscribed = True
+        self.orchard_cursor = self.mempool.orchard.cursor
+        return self.orchard_cursor
+
+    async def nito_mempool_read(self, after=None, target=None, page=0):
+        self.bump_cost(0.3)
+        try:
+            return await self.mempool.orchard.read_for_session(after, target, page)
+        except ValueError as error:
+            raise RPCError(BAD_REQUEST, str(error)) from None
+
     async def nito_private_get_state(self):
         '''Return compact public Nito private index state.'''
         self.bump_cost(0.5)
@@ -1797,6 +1818,10 @@ class ElectrumX(SessionBase):
             'server.ping': self.ping,
             'server.version': self.server_version,
         }
+
+        if getattr(self.mempool, 'orchard', None) is not None:
+            handlers['blockchain.nito.private.v2.mempool.subscribe'] = self.nito_mempool_subscribe
+            handlers['blockchain.nito.private.v2.mempool.read'] = self.nito_mempool_read
 
         if ptuple >= (1, 4, 2):
             handlers['blockchain.scripthash.unsubscribe'] = self.scripthash_unsubscribe

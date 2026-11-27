@@ -83,6 +83,9 @@ class Env(EnvBase):
         # an already repaired index.  Transparent history and UTXOs are never
         # part of this operation.
         self.nito_orchard_repair = self.default('NITO_ORCHARD_REPAIR', '').strip()
+        self.nito_mempool_bulk_kib_per_sec = self.integer('NITO_MEMPOOL_BULK_KIB_PER_SEC', 8192)
+        if self.nito_mempool_bulk_kib_per_sec <= 0:
+            raise self.Error('NITO_MEMPOOL_BULK_KIB_PER_SEC must be positive')
 
         # Server limits to help prevent DoS
 

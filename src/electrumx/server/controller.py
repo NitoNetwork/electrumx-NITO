@@ -119,6 +119,11 @@ class Controller(ServerBase):
                 refresh_secs=env.daemon_poll_interval_mempool_msec/1000,
             )
 
+            if env.coin.NAME == 'Nito':
+                mempool.enable_orchard(daemon.mempool_tip, lambda: (
+                    db.db_tip if db.private_enabled and db.db_height >= db.private_activation_height
+                    else None), env.nito_mempool_bulk_kib_per_sec)
+
             session_mgr = SessionManager(
                 env=env,
                 db=db,

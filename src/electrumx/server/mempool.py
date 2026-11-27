@@ -22,6 +22,7 @@ from electrumx.lib.hash import hash_to_hex_str, hex_str_to_hash
 from electrumx.lib.tx import SkipTxDeserialize
 from electrumx.lib.util import class_logger, chunks, OldTaskGroup
 from electrumx.server.db import UTXO
+from electrumx.server.nito_mempool import OrchardMempool, compact_payload
 
 if TYPE_CHECKING:
     from electrumx.lib.coins import Coin
@@ -119,6 +120,7 @@ class MemPool:
         self.coin = coin
         self.api = api
         self.logger = class_logger(__name__, self.__class__.__name__)
+        self.orchard = None
         self.txs = {}  # type: Dict[bytes, MemPoolTx]
         self.hashXs = defaultdict(set)  # None can be a key
         self.cached_compact_histogram = []
@@ -126,6 +128,11 @@ class MemPool:
         self.log_status_secs = log_status_secs
         # Prevents mempool refreshes during fee histogram calculation
         self.lock = Lock()
+
+    def enable_orchard(self, core_tip, indexed_tip, bulk_kib_per_sec):
+        self.orchard = OrchardMempool(bulk_kib_per_sec)
+        self.core_tip = core_tip
+        self.indexed_tip = indexed_tip
 
     async def _logging(self, synchronized_event):
         '''Print regular logs of mempool stats.'''
@@ -256,13 +263,26 @@ class MemPool:
         touched = set()
         while True:
             height = self.api.cached_height()
+            tip = self.indexed_tip() if self.orchard else None
+            if tip and hash_to_hex_str(tip) != await self.core_tip():
+                tip = None
             hex_hashes = await self.api.mempool_hashes()
             if height != await self.api.height():
                 continue
             hashes = {hex_str_to_hash(hh) for hh in hex_hashes}
             try:
                 async with self.lock:
+                    if self.orchard:
+                        self.orchard.prune(hashes)
                     await self._process_mempool(hashes, touched, height)
+                    if self.orchard:
+                        await self._restore_orchard()
+                        tip_hex = hash_to_hex_str(tip) if tip else None
+                        if tip and (tip != self.indexed_tip() or tip_hex != await self.core_tip()):
+                            tip_hex = None
+                        if hashes.difference(self.txs, self.orchard.records):
+                            tip_hex = None
+                        self.orchard.publish(tip_hex)
             except DBSyncError:
                 # The UTXO DB is not at the same height as the
                 # mempool; wait and try again
@@ -273,6 +293,21 @@ class MemPool:
                 await self.api.on_mempool(touched, height)
                 touched = set()
             await sleep(self.refresh_secs)
+
+    async def _restore_orchard(self):
+        feed = self.orchard
+        if not feed.missing or feed.size + sum(feed.missing.values()) > feed.MAX_BYTES:
+            return
+
+        def decode(batch, raws):
+            return [(key, compact_payload(self.coin.DESERIALIZER(raw).read_tx_and_vsize()[0]))
+                    for key, raw in zip(batch, raws) if raw]
+
+        for batch in chunks(list(feed.missing), 200):
+            raws = await self.api.raw_transactions(map(hash_to_hex_str, batch))
+            for key, payload in await run_in_thread(decode, batch, raws):
+                if payload:
+                    feed.remember(key, payload)
 
     async def _process_mempool(self, all_hashes: Set[bytes], touched, mempool_height):
         # Re-sync with the new set of hashes
@@ -300,15 +335,15 @@ class MemPool:
             for hashes in chunks(new_hashes, 200):
                 coro = self._fetch_and_accept(hashes, all_hashes, touched)
                 await group.spawn(coro)
-            if mempool_height != self.api.db_height():
-                raise DBSyncError
-
             tx_map = {}
             utxo_map = {}
             async for task in group:
                 deferred, unspent = task.result()
                 tx_map.update(deferred)
                 utxo_map.update(unspent)
+
+            if mempool_height != self.api.db_height():
+                raise DBSyncError
 
             prior_count = 0
             # FIXME: this is not particularly efficient
@@ -326,6 +361,8 @@ class MemPool:
         hex_hashes_iter = (hash_to_hex_str(hash) for hash in hashes)
         raw_txs = await self.api.raw_transactions(hex_hashes_iter)
 
+        orchard_rows = {}
+
         def deserialize_txs() -> Dict[bytes, MemPoolTx]:
             """This function is pure"""
             to_hashX = self.coin.hashX_from_script
@@ -342,6 +379,8 @@ class MemPool:
                 except SkipTxDeserialize as ex:
                     self.logger.debug(f'skipping tx {hash_to_hex_str(hash)}: {ex}')
                     continue
+                if self.orchard and getattr(tx, 'private_effects', None):
+                    orchard_rows[hash] = compact_payload(tx)
                 # Convert the inputs and outputs into (hashX, value) pairs
                 # Drop generation-like inputs from MemPoolTx.prevouts
                 txin_pairs = tuple((txin.prev_hash, txin.prev_idx)
@@ -360,6 +399,9 @@ class MemPool:
 
         # Thread this potentially slow operation so as not to block
         tx_map = await run_in_thread(deserialize_txs)  # type: Dict[bytes, MemPoolTx]
+
+        for key, data in orchard_rows.items():
+            self.orchard.remember(key, data)
 
         # Determine all prevouts not in the mempool, and fetch the
         # UTXO information from the database.  Failed prevout lookups

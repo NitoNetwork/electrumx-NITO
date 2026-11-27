@@ -243,6 +243,45 @@ This is confirmed live value, not necessarily theoretical cumulative issuance.
 Unspendable genesis value, destroyed outputs and unclaimed rewards explain
 differences. Mempool balances are separate.
 
+## Unconfirmed Orchard transactions
+
+Two optional methods under `blockchain.nito.private.v2.mempool.` expose the local
+Core mempool on the same Electrum connection. This view is shared across clients
+and kept in RAM. It becomes available once the active Orchard index and Core
+agree on the chain tip and the mempool poll is complete.
+
+* `subscribe()` returns an opaque revision string (32 lowercase hexadecimal
+  characters), or null while unavailable. Notifications use the same method and
+  a single parameter containing the new value. A notification invalidates the
+  client's cached view. It carries no transactions.
+* `read(after=null, target=null, page=0)` returns `revision`, `latest`, `tip`,
+  `sample`, `rows` and `next`. Start with null cursors for a full snapshot,
+  including transactions already present when connecting. Supply the last
+  installed revision as `after` for its immediate successor. Across pages,
+  keep `after` unchanged, pin `target` to the returned `revision`, and use the
+  returned `next` integer until null. Apply only complete revisions. Continue
+  until `revision == latest`. Reading from the current revision yields no rows.
+  `sample` counts completed, available polls in this server process, including
+  polls with unchanged membership. It is not a persistent cursor.
+* Each row is `[txid, payload]`. A null payload removes the transaction. A
+  non-null payload is standard base64 of consecutive 148-byte public actions
+  in transaction order: nullifier (32), cmx (32), ephemeral key (32), and
+  compact ciphertext (52). There are no commitment positions in this view.
+  Trial-decrypt locally and match public nullifiers to locally held notes.
+* Match the final page's `tip` to the confirmed compact index tip before
+  displaying the combined balance. A removal can represent mining, replacement
+  or eviction. Reconcile the confirmed scan first, then replace the pending
+  effects atomically. Pending outputs have no witness and are not spendable.
+* The server retains eight revisions, budgets 48 KiB per page for compact rows,
+  and caps the live encoded entries at 8 MiB. The process also uses memory for
+  metadata and retained revisions. If the live set exceeds the budget, the
+  view becomes unavailable instead of returning a partial balance. An expired
+  cursor or a server restart requires a fresh snapshot. On unavailable data or
+  an older server without these methods, wallets can still show confirmed data.
+* Large pages share an egress budget of 8192 KiB/s, adjustable with the positive
+  integer `NITO_MEMPOOL_BULK_KIB_PER_SEC`. A 96 KiB burst is allowed. Pages below
+  4 KiB, change notifications and standard Electrum traffic bypass this queue.
+
 ## Reproducible server qualification
 
 Run the focused parser, index, schema and reorganization tests before the full

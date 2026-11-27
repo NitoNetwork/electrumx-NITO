@@ -258,6 +258,9 @@ class Daemon:
         # Convert hex string to bytes
         return [hex_to_bytes(block) for block in blocks]
 
+    async def mempool_tip(self):
+        return await self._send_single('getbestblockhash')
+
     async def mempool_hashes(self):
         '''Update our record of the daemon's mempool hashes.'''
         return await self._send_single('getrawmempool')
