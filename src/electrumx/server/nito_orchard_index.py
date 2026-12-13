@@ -12,9 +12,10 @@ from struct import Struct
 
 from electrumx.lib.hash import hash_to_hex_str
 from electrumx.lib.orchard import orchard
+from electrumx.lib.util import increment_byte_string
 from electrumx.server.nito_private import (
     ACTION_PREFIX, NULLIFIER_PREFIX, COMMITMENT_PREFIX, STATE_KEY,
-    action_key, action_to_rpc, serialize_action, deserialize_action,
+    action_key, action_key_at, action_to_rpc, serialize_action, deserialize_action, unpack_action,
     pack_u32, pack_u64, unpack_u32,
 )
 
@@ -31,6 +32,8 @@ MAX_COMPACT_PAGE_BYTES = 330 * 1024
 RPC_ENVELOPE_BYTES = 128  # Single response with a conventional client ID.
 COMPACT_ACTION = Struct('<BI32s32s32s32s52s')
 HASH_HEX = re.compile('[0-9a-f]{64}')
+_BLOCK_SIZE = len(json.dumps(dict(height=0, block_hash='0' * 64, previous_block_hash='0' * 64,
+                                  action_count=0, orchard_root='0' * 64, actions='')))
 INDEX_PREFIXES = (ACTION_PREFIX, NULLIFIER_PREFIX, COMMITMENT_PREFIX, BLOCK, NODE)
 
 
@@ -301,13 +304,20 @@ def read_compact_range(storage, start_height, count, expected_tip=None):
                 more=next_height <= state['height'], blocks=blocks)
 
 
-def _checkpoint(storage, height, *, activation_base=False):
-    raw = storage.get(BLOCK + pack_u32(height))
+def _height_range(storage, prefix, start, end):
+    # Heights are big-endian. Seek directly to start, including malformed
+    # keys with no suffix, and never cross into the next page or namespace.
+    stop = prefix + pack_u32(end) if end < 2**32 else increment_byte_string(prefix)
+    return storage.iterator(start=prefix + pack_u32(start), stop=stop)
+
+
+def _checkpoint(raw, height, *, activation_base=False):
     if raw is None:
         if activation_base:  # Older indexes may omit the empty checkpoint.
             return None
         raise ValueError('missing private block checkpoint')
-    block = json.loads(raw)
+    # encode() always writes ASCII. Avoid JSON's per-row encoding detection.
+    block = json.loads(raw.decode('utf-8'))
     if (not isinstance(block, dict) or type(block.get('height')) is not int
             or block['height'] != height or type(block.get('action_count')) is not int
             or not 0 <= block['action_count'] <= 2**32
@@ -322,25 +332,32 @@ def _checkpoint(storage, height, *, activation_base=False):
     return block
 
 
-def _packed_actions(storage, height, first, end):
+def _block_size(block):
+    # After validation only the widths of these two numbers can vary.
+    # Genesis has a null parent. Keep exact sizing for extra fields too.
+    if not block['height'] or len(block) != 5:
+        return len(json.dumps(dict(block, actions='')))
+    return _BLOCK_SIZE - 2 + len(str(block['height'])) + len(str(block['action_count']))
+
+
+def _packed_actions(rows, height, first, end):
     # The stored action decoder validates the version and field lengths.
     # Only the txid is reversed, to match the display order of the v2 RPC.
     packed = bytearray()
-    position = first
-    for key, raw in storage.iterator(prefix=ACTION_PREFIX + pack_u32(height)):
-        try:
-            action = deserialize_action(raw)
-        except IndexError:
-            raise ValueError('invalid stored action field length') from None
-        if (position >= end or action.commitment_index != position
-                or action.height != height or action_key(action) != key):
+    previous_key = b''
+    for position in range(first, end):
+        row = next(rows, None)
+        if row is None:
+            raise ValueError('missing private action')
+        key, raw = row
+        (stored_height, tx_hash, tx_pos, action_pos, version, nullifier,
+         cmx, ephemeral_key, ciphertext, _, _, index) = unpack_action(raw)
+        if (key <= previous_key or index != position or stored_height != height
+                or key != action_key_at(height, tx_pos, action_pos)):
             raise ValueError('inconsistent private action index')
+        previous_key = key
         packed.extend(COMPACT_ACTION.pack(
-            action.action_version, position, action.tx_hash[::-1], action.nullifier,
-            action.cmx, action.ephemeral_key, action.compact_ciphertext))
-        position += 1
-    if position != end:
-        raise ValueError('missing private action')
+            version, position, tx_hash[::-1], nullifier, cmx, ephemeral_key, ciphertext))
     return b64encode(packed).decode('ascii')
 
 
@@ -350,18 +367,25 @@ def read_compact_range_v3(storage, start_height, count, expected_tip):
     blocks = []
     page = dict(state, api_version=3, start_height=start_height, count=count,
                 next_height=end, more=False, blocks=blocks)
+    if start_height == end:
+        page['count'] = 0
+        return page
     # Upper bound with JSON spaces, the terminal header added by the session,
     # and the longest possible count, next_height and more for this request.
     remaining = MAX_COMPACT_PAGE_BYTES - len(json.dumps(dict(page, last_header='0' * 160)))
     envelope = RPC_ENVELOPE_BYTES
     previous = None
-    if start_height and start_height < end:
-        previous = _checkpoint(storage, start_height - 1,
+    if start_height:
+        previous = _checkpoint(storage.get(BLOCK + pack_u32(start_height - 1)), start_height - 1,
                                activation_base=start_height == state.get('activation_height', 0))
     first = previous['action_count'] if previous else 0
     position = first
+    checkpoints = _height_range(storage, BLOCK, start_height, end)
     for height in range(start_height, end):
-        block = _checkpoint(storage, height)
+        row = next(checkpoints, None)
+        if row is None or row[0] != BLOCK + pack_u32(height):
+            raise ValueError('missing private block checkpoint or invalid key')
+        block = _checkpoint(row[1], height)
         total = block['action_count']
         if total < position or total > state['action_count']:
             raise ValueError('inconsistent private action count')
@@ -376,7 +400,7 @@ def read_compact_range_v3(storage, start_height, count, expected_tip):
         # A cumulative checkpoint gives the exact Base64 length before any
         # action reads. Never start reading a block that cannot fit.
         nbytes = (total - position) * COMPACT_ACTION.size
-        size = len(json.dumps(dict(block, actions=''))) + 4 * ((nbytes + 2) // 3)
+        size = _block_size(block) + 4 * ((nbytes + 2) // 3)
         # aiorpcX omits spaces after each colon and comma. Use only these
         # guaranteed savings for the envelope, retaining the original page
         # boundaries once the blocks already cover that overhead.
@@ -387,12 +411,26 @@ def read_compact_range_v3(storage, start_height, count, expected_tip):
             if not blocks:
                 raise ValueError('block exceeds compact response limit')
             break
-        block['actions'] = _packed_actions(storage, height, position, total)
         blocks.append(block)
         remaining -= size
         position = total
         previous = block
+    else:
+        if next(checkpoints, None) is not None:
+            raise ValueError('unexpected private block checkpoint')
+
     next_height = start_height + len(blocks)
+    # Scan exactly the accepted page. A stray row in an empty block either
+    # fails the next non-empty block's height check or remains at exhaustion.
+    rows = _height_range(storage, ACTION_PREFIX, start_height, next_height)
+    position = first
+    for block in blocks:
+        total = block['action_count']
+        block['actions'] = ('' if total == position else
+                            _packed_actions(rows, block['height'], position, total))
+        position = total
+    if next(rows, None) is not None:
+        raise ValueError('unexpected private action')
     page.update(count=len(blocks), next_height=next_height, more=next_height <= state['height'])
     return page
 

@@ -58,13 +58,14 @@ class Storage:
         '''
         raise NotImplementedError
 
-    def iterator(self, prefix=b'', reverse=False):
+    def iterator(self, prefix=b'', reverse=False, *, start=None, stop=None):
         '''Return an iterator that yields (key, value) pairs from the
         database sorted by key.
 
         If `prefix` is set, only keys starting with `prefix` will be
         included.  If `reverse` is True the items are returned in
-        reverse order.
+        reverse order. A forward range may instead specify an inclusive
+        start and exclusive stop, without a prefix.
         '''
         raise NotImplementedError
 
@@ -118,8 +119,11 @@ class RocksDB(Storage):
     def write_batch(self):
         return RocksDBWriteBatch(self.db)
 
-    def iterator(self, prefix=b'', reverse=False):
-        return RocksDBIterator(self.db, prefix, reverse)
+    def iterator(self, prefix=b'', reverse=False, *, start=None, stop=None):
+        if start is not None or stop is not None:
+            if prefix or reverse or start is None or stop is None:
+                raise ValueError('expected a bounded forward range')
+        return RocksDBIterator(self.db, prefix, reverse, start, stop)
 
 
 class RocksDBWriteBatch:
@@ -140,8 +144,9 @@ class RocksDBWriteBatch:
 class RocksDBIterator:
     '''An iterator for RocksDB.'''
 
-    def __init__(self, db, prefix, reverse):
+    def __init__(self, db, prefix, reverse, start=None, stop=None):
         self.prefix = prefix
+        self.stop = stop
         if reverse:
             self.iterator = reversed(db.iteritems())
             nxt_prefix = util.increment_byte_string(prefix)
@@ -155,13 +160,13 @@ class RocksDBIterator:
                 self.iterator.seek_to_last()
         else:
             self.iterator = db.iteritems()
-            self.iterator.seek(prefix)
+            self.iterator.seek(start if start is not None else prefix)
 
     def __iter__(self):
         return self
 
     def __next__(self):
         k, v = next(self.iterator)
-        if not k.startswith(self.prefix):
+        if (self.stop is not None and k >= self.stop) or not k.startswith(self.prefix):
             raise StopIteration
         return k, v

@@ -7,8 +7,10 @@ import pytest
 
 from electrumx.lib.coins import Bitcoin, Nito, NitoTestnet
 from electrumx.lib.hash import double_sha256, hash_to_hex_str
+from electrumx.lib.lrucache import LRUCache
+from electrumx.server.db import DB
 from electrumx.server.env import Env
-from electrumx.server.session import ElectrumX, scripthash_to_hashX
+from electrumx.server.session import ElectrumX, SessionManager, scripthash_to_hashX
 
 
 def make_session(coin=NitoTestnet):
@@ -16,6 +18,8 @@ def make_session(coin=NitoTestnet):
     session.coin = coin
     session.mempool = SimpleNamespace(transaction_summaries=AsyncMock(return_value=[]))
     session.session_mgr = SimpleNamespace(limited_history=AsyncMock(return_value=([], 0.2)))
+    session.session_mgr.subscription_histories = AsyncMock(return_value=None)
+    session.session_mgr.compact_read_lock = asyncio.Lock()
     session.hashX_subs = {}
     session.mempool_statuses = {}
     session.bump_cost = Mock()
@@ -43,6 +47,116 @@ def test_recommended_session_limits_are_opt_in(monkeypatch, tmp_path):
     monkeypatch.setenv('COST_HARD_LIMIT', '2000')
     with pytest.raises(Env.Error, match='COST_HARD_LIMIT'):
         Env()
+
+
+@pytest.fixture
+def grouped():
+    session = make_session()
+    mgr = object.__new__(SessionManager)
+    session.session_mgr = mgr
+    mgr._reorg_count = 0
+    mgr._history_cache = LRUCache(maxsize=1000)
+    mgr.env = SimpleNamespace(max_send=350000)
+    db = mgr.db = object.__new__(DB)
+    db.db_height = db.fs_height = 1
+    db.db_tip = bytes(32)
+    db.utxo_flush_count = 1
+    db.history = SimpleNamespace(flush_count=1, get_txnums=Mock(return_value=[]))
+    db.fs_tx_hash = Mock(return_value=(b'x' * 32, 1))
+    db.limited_history = AsyncMock(return_value=[])
+    db.small_histories = AsyncMock(wraps=db.small_histories)
+    return session
+
+
+@pytest.mark.asyncio
+async def test_grouped_misses_keep_costs_status_and_cache_hits(grouped):
+    mgr = grouped.session_mgr
+    db = mgr.db
+    hashes = [f'{i:064x}' for i in range(20)]
+    db.history.get_txnums.side_effect = [[0]] + [[]] * 19
+    rows = await grouped.nito_scripthash_subscribe_many(hashes)
+    assert rows[0]['status'] and all(row['status'] is None for row in rows[1:])
+    assert sum(c.args[0] for c in grouped.bump_cost.call_args_list) == pytest.approx(
+        6 + 0.001 + 67 * 0.00002)
+    assert await grouped.nito_scripthash_subscribe_many(hashes) == rows
+    db.small_histories.assert_awaited_once()
+    assert db.history.get_txnums.call_count == 20
+    db.limited_history.assert_not_awaited()
+    assert (mgr._history_cache.num_lookups, mgr._history_cache.num_hits) == (40, 20)
+    assert await grouped.scripthash_subscribe(hashes[0]) == rows[0]['status']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['reorg', 'tip', 'flush', 'files'])
+async def test_prefetch_discarded_on_chain_change(grouped, change):
+    mgr = grouped.session_mgr
+    db = mgr.db
+    def lookup(key, limit):
+        if change == 'tip':
+            db.db_tip = b'y' * 32
+        elif change == 'reorg':
+            mgr._reorg_count += 1
+        elif change == 'files':
+            db.fs_height += 1
+        else:
+            db.history.flush_count += 1
+        return [0]
+    db.history.get_txnums.side_effect = lookup
+    rows = await grouped.nito_scripthash_subscribe_many(['ab' * 32, 'cd' * 32])
+    assert all(row['status'] is None for row in rows)
+    assert db.limited_history.await_count == 2
+    if change in ('files', 'flush'):
+        await grouped.nito_scripthash_subscribe_many(['11' * 32, '22' * 32])
+        db.small_histories.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('second', [range(65), OSError('history read failed'), [2]])
+async def test_prefetch_stops_at_first_large_failed_or_unresolved_history(grouped, second):
+    db = grouped.session_mgr.db
+    db.history.get_txnums.side_effect = [[], second]
+    db.fs_tx_hash.return_value = (None, 2)
+    db.limited_history.side_effect = RPCError(1, 'read failed')
+    hashes = ['12' * 32, '34' * 32, '56' * 32]
+    with pytest.raises(RPCError, match='read failed'):
+        await grouped.nito_scripthash_subscribe_many(hashes)
+    assert db.history.get_txnums.call_count == 2
+    assert grouped.hashX_subs == {scripthash_to_hashX(hashes[0]): hashes[0]}
+    db.limited_history.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_group_does_not_read_past_cached_error(grouped):
+    mgr = grouped.session_mgr
+    mgr._history_cache[scripthash_to_hashX('ab' * 32)] = RPCError(1, 'history too large')
+    with pytest.raises(RPCError, match='history too large'):
+        await grouped.nito_scripthash_subscribe_many(['ab' * 32, 'cd' * 32, '12' * 32])
+    mgr.db.small_histories.assert_not_awaited()
+    assert not grouped.hashX_subs
+
+
+@pytest.mark.asyncio
+async def test_compact_queue_cancellation_and_error_release_next_reader():
+    session = make_session()
+    entered = asyncio.Event()
+    async def hold(*_):
+        entered.set()
+        await asyncio.Event().wait()
+    session._compact_page = AsyncMock(side_effect=hold)
+    async def read():
+        return await session.nito_private_get_compact_range_v3(0, 1, 'ab' * 32)
+    first = asyncio.create_task(read())
+    await asyncio.wait_for(entered.wait(), 2)
+    second = asyncio.create_task(read())
+    await asyncio.sleep(0)
+    session._compact_page.assert_awaited_once()
+    session._compact_page.side_effect = RPCError(1, 'stale')
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    with pytest.raises(RPCError, match='stale'):
+        await asyncio.wait_for(second, 2)
+    assert not session.session_mgr.compact_read_lock.locked()
 
 
 @pytest.mark.parametrize('coin', [Nito, NitoTestnet, Bitcoin])
@@ -103,7 +217,7 @@ async def test_concurrent_batches_cannot_replace_alias_during_lookup():
     first, second = 'aa' * 32, 'bb' * 21 + 'aa' * 11
     key = scripthash_to_hashX(first)
 
-    async def lookup(_):
+    async def lookup(_, *, prefetched=None):
         if not entered.is_set():
             entered.set()
             await finish.wait()

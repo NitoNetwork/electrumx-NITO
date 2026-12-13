@@ -1,7 +1,8 @@
 import pytest
 import os
+from types import SimpleNamespace
 
-from electrumx.server.storage import Storage, db_class
+from electrumx.server.storage import RocksDB, Storage, db_class
 from electrumx.lib.util import subclasses
 
 # Find out which db engines to test
@@ -64,6 +65,26 @@ def test_iterator_reverse(db):
             (b"abc" + str.encode(str(i)), str.encode(str(i))) for
             i in reversed(range(5))
         ]
+
+
+def test_rocksdb_adapter_seeks_to_start_and_preserves_prefix_reads():
+    # Simulate the native cursor so this adapter contract runs without python-rocksdb.
+    keys = [b'a', b'ab', b'ab1', b'ab2', b'ab3', b'ac']
+    seeks = []
+
+    class Cursor:
+        def seek(self, start):
+            seeks.append(start)
+            self.rows = ((key, b'') for key in keys if key >= start)
+
+        def __next__(self):
+            return next(self.rows)
+
+    db = object.__new__(RocksDB)
+    db.db = SimpleNamespace(iteritems=Cursor)
+    assert [k for k, _ in db.iterator(start=b'ab1', stop=b'ab3')] == keys[2:4]
+    assert [k for k, _ in db.iterator(prefix=b'ab')] == keys[1:5]
+    assert seeks == [b'ab1', b'ab']
 
 
 def test_close(db):

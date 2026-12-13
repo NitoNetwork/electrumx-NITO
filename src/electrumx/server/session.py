@@ -161,6 +161,7 @@ class SessionManager:
         self.start_time = time.time()
         self._method_counts = defaultdict(int)
         self._reorg_count = 0
+        self.compact_read_lock = asyncio.Lock()
         self._history_cache = LRUCache(maxsize=1000)
         self._txids_cache = LRUCache(maxsize=1000)
         # Really a MerkleCache cache
@@ -809,7 +810,28 @@ class SessionManager:
         self.txs_sent += len(tx_package)
         return result
 
-    async def limited_history(self, hashX):
+    def _history_epoch(self):
+        db = self.db
+        if db.fs_height != db.db_height or db.history.flush_count != db.utxo_flush_count:
+            return None  # The files, history and UTXO batches are still converging.
+        return (db.db_tip, db.utxo_flush_count, self._reorg_count)
+
+    async def subscription_histories(self, watches):
+        '''Group short cache misses without reserving any subscriptions.'''
+        missing = []
+        for key in watches:
+            if key not in self._history_cache:
+                missing.append(key)
+            elif isinstance(self._history_cache[key], Exception):
+                break
+        if len(missing) < 2:
+            return None
+        epoch = self._history_epoch()
+        if epoch is None:
+            return None
+        return epoch, await self.db.small_histories(missing)
+
+    async def limited_history(self, hashX, *, prefetched=None):
         '''Returns a pair (history, cost).
 
         History is a sorted list of (tx_hash, height) tuples, or an RPCError.'''
@@ -822,7 +844,11 @@ class SessionManager:
             result = self._history_cache[hashX]
             self._history_cache.num_hits += 1
         except KeyError:
-            result = await self.db.limited_history(hashX, limit=limit)
+            if (prefetched and prefetched[0] == self._history_epoch()
+                    and hashX in prefetched[1]):
+                result = prefetched[1][hashX]
+            else:
+                result = await self.db.limited_history(hashX, limit=limit)
             cost += 0.1 + len(result) * 0.001
             if len(result) >= limit:
                 result = RPCError(BAD_REQUEST, f'history too large', cost=cost)
@@ -1191,14 +1217,14 @@ class ElectrumX(SessionBase):
         self.bump_cost(1.0)
         return self.peer_mgr.on_peers_subscribe(self.is_tor())
 
-    async def address_status(self, hashX):
+    async def address_status(self, hashX, *, prefetched=None):
         '''Returns an address status.
 
         Status is a hex string, but must be None if there is no history.
         '''
         # Note history is ordered and mempool unordered in electrum-server
         # For mempool, height is -1 if it has unconfirmed inputs, otherwise 0
-        db_history, cost = await self.session_mgr.limited_history(hashX)
+        db_history, cost = await self.session_mgr.limited_history(hashX, prefetched=prefetched)
         mempool = await self.mempool.transaction_summaries(hashX)
 
         status = ''.join(f'{hash_to_hex_str(tx_hash)}:'
@@ -1247,9 +1273,9 @@ class ElectrumX(SessionBase):
                 for utxo in utxos
                 if (utxo.tx_hash, utxo.tx_pos) not in spends]
 
-    async def hashX_subscribe(self, hashX, alias, *, reject_conflicts=False):
+    async def hashX_subscribe(self, hashX, alias, *, reject_conflicts=False, prefetched=None):
         # Store the subscription only after address_status succeeds
-        result = await self.address_status(hashX)
+        result = await self.address_status(hashX, prefetched=prefetched)
         # Another request may have installed a watch during the lookup.
         if reject_conflicts and self.hashX_subs.get(hashX, alias) != alias:
             raise RPCError(BAD_REQUEST, 'conflicting script hash')
@@ -1354,9 +1380,11 @@ class ElectrumX(SessionBase):
 
         # Do not multiply the connection's task concurrency by the batch size.
         # Each successful read starts sending ordinary notifications immediately.
+        prefetched = await self.session_mgr.subscription_histories(watches)
         result = []
         for key, alias in watches.items():
-            status = await self.hashX_subscribe(key, alias, reject_conflicts=True)
+            status = await self.hashX_subscribe(key, alias, reject_conflicts=True,
+                                                prefetched=prefetched)
             result.append({'scripthash': alias, 'status': status})
         return result
 
@@ -1759,6 +1787,12 @@ class ElectrumX(SessionBase):
                 or not isinstance(expected_tip, str) or not re.fullmatch('[0-9a-f]{64}', expected_tip)):
             raise RPCError(BAD_REQUEST, 'invalid compact range or expected tip')
         self.bump_cost(1.0)
+        # A page already serializes on the DB lock. Queue here instead of
+        # occupying history workers while waiting for the preceding page.
+        async with self.session_mgr.compact_read_lock:
+            return await self._compact_page(start_height, count, expected_tip)
+
+    async def _compact_page(self, start_height, count, expected_tip):
         try:
             page = await self.db.nito_private_compact_range_v3(start_height, count, expected_tip)
         except ValueError as e:

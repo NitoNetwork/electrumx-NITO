@@ -12,7 +12,8 @@ Seeds, spending keys and full viewing keys must stay client-side.
 '''
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from struct import Struct
+from typing import Dict, List, Optional, Sequence, Union
 
 from electrumx.lib.hash import hash_to_hex_str
 from electrumx.lib.util import pack_varbytes
@@ -22,6 +23,11 @@ ACTION_PREFIX = b'QB'
 NULLIFIER_PREFIX = b'QN'
 COMMITMENT_PREFIX = b'QC'
 STATE_KEY = b'QS'
+
+# The two CompactSize lengths in a schema 2 record are always one byte.
+# Check both markers and the version before exposing any decoded fields.
+_STORED_ACTION = Struct('>IIHQBB32s32s32s32sB32sB52s')
+
 
 @dataclass(frozen=True, slots=True)
 class PrivateAction:
@@ -63,27 +69,12 @@ def unpack_u64(raw: bytes) -> int:
     return int.from_bytes(raw, 'big')
 
 
-def _read_varint(raw: bytes, offset: int) -> Tuple[int, int]:
-    n = raw[offset]
-    offset += 1
-    if n < 253:
-        return n, offset
-    if n == 253:
-        return int.from_bytes(raw[offset:offset + 2], 'little'), offset + 2
-    if n == 254:
-        return int.from_bytes(raw[offset:offset + 4], 'little'), offset + 4
-    return int.from_bytes(raw[offset:offset + 8], 'little'), offset + 8
-
-
-def _read_varbytes(raw: bytes, offset: int) -> Tuple[bytes, int]:
-    size, offset = _read_varint(raw, offset)
-    end = offset + size
-    return raw[offset:end], end
+def action_key_at(height, tx_position, action_position):
+    return ACTION_PREFIX + pack_u32(height) + pack_u32(tx_position) + pack_u16(action_position)
 
 
 def action_key(action: PrivateAction) -> bytes:
-    return (ACTION_PREFIX + pack_u32(action.height) +
-            pack_u32(action.tx_position) + pack_u16(action.action_position))
+    return action_key_at(action.height, action.tx_position, action.action_position)
 
 
 def serialize_action(action: PrivateAction) -> bytes:
@@ -102,47 +93,21 @@ def serialize_action(action: PrivateAction) -> bytes:
     return header + pack_varbytes(action.ephemeral_key) + pack_varbytes(action.compact_ciphertext)
 
 
-def deserialize_action(raw: bytes) -> PrivateAction:
-    if len(raw) != 234:
+def unpack_action(raw: bytes) -> tuple:
+    """Validate a stored action and return fields in PrivateAction constructor order."""
+    if len(raw) != _STORED_ACTION.size:
         raise ValueError('invalid stored Nito action length')
-    offset = 0
-    height = unpack_u32(raw[offset:offset + 4])
-    offset += 4
-    tx_position = unpack_u32(raw[offset:offset + 4])
-    offset += 4
-    action_position = unpack_u16(raw[offset:offset + 2])
-    offset += 2
-    commitment_index = unpack_u64(raw[offset:offset + 8])
-    offset += 8
-    action_version = raw[offset]
-    view_tag = raw[offset + 1]
-    offset += 2
-    tx_hash = raw[offset:offset + 32]
-    offset += 32
-    nullifier = raw[offset:offset + 32]
-    offset += 32
-    cmx = raw[offset:offset + 32]
-    offset += 32
-    anchor = raw[offset:offset + 32]
-    offset += 32
-    ephemeral_key, offset = _read_varbytes(raw, offset)
-    compact_ciphertext, offset = _read_varbytes(raw, offset)
-    if offset != len(raw) or len(ephemeral_key) != 32 or len(compact_ciphertext) != 52 or action_version != 1:
-        raise ValueError('trailing bytes in Nito private action')
-    return PrivateAction(
-        height=height,
-        tx_hash=tx_hash,
-        tx_position=tx_position,
-        action_position=action_position,
-        action_version=action_version,
-        nullifier=nullifier,
-        cmx=cmx,
-        ephemeral_key=ephemeral_key,
-        compact_ciphertext=compact_ciphertext,
-        view_tag=view_tag,
-        anchor=anchor,
-        commitment_index=commitment_index,
-    )
+    (height, tx_position, action_position, commitment_index, version, tag,
+     tx_hash, nullifier, cmx, anchor, key_size, ephemeral_key,
+     ciphertext_size, ciphertext) = _STORED_ACTION.unpack(raw)
+    if version != 1 or key_size != 32 or ciphertext_size != 52:
+        raise ValueError('invalid stored Nito action version or field length')
+    return (height, tx_hash, tx_position, action_position, version, nullifier,
+            cmx, ephemeral_key, ciphertext, tag, anchor, commitment_index)
+
+
+def deserialize_action(raw: bytes) -> PrivateAction:
+    return PrivateAction(*unpack_action(raw))
 
 
 def action_to_rpc(action: PrivateAction) -> Dict[str, Union[int, str]]:

@@ -726,6 +726,33 @@ class DB:
                 batch.put(nito_private.REPAIR_DONE, self.private_repair_request.encode())
         self.private_needs_repair = False
 
+    async def small_histories(self, hashXs):
+        '''Read a bounded prefix of a subscription group in one worker.
+
+        Stop at the first large or incomplete history. The caller uses the
+        ordinary request path (including reorg retries) for the rest.
+        '''
+        def read_histories():
+            result = {}
+            remaining = 64  # Total tx hash reads, not per address.
+            for hashX in hashXs:
+                try:
+                    nums = list(self.history.get_txnums(hashX, remaining + 1))
+                    if len(nums) > remaining:
+                        break
+                    history = [self.fs_tx_hash(n) for n in nums]
+                except Exception:
+                    # Preserve earlier watches. Retry this key in limited_history
+                    # where the caller handles the original storage error.
+                    break
+                if any(tx_hash is None or len(tx_hash) != 32 for tx_hash, _ in history):
+                    break
+                result[hashX] = history
+                remaining -= len(nums)
+            return result
+
+        return await run_in_thread(read_histories)
+
     async def limited_history(self, hashX, *, limit=1000):
         '''Return an unpruned, sorted list of (tx_hash, height) tuples of
         confirmed transactions that touched the address, earliest in
