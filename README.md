@@ -18,6 +18,7 @@ with a synced Nito Core node.
 - NITO mainnet coin definition
 - Nito v4 Orchard transaction deserialization
 - Compact public Bech32x action index for light wallets
+- [Grouped transparent subscriptions and packed Orchard downloads](docs/nito-v4-orchard.md#compact-range-v3-and-grouped-subscriptions)
 - Nito private compact-range, nullifier, witness and pool-state RPCs
 - Public TCP, SSL, and WSS service examples
 - Systemd service examples
@@ -55,12 +56,27 @@ Operational requirements:
 See [docs/nito-v4-orchard.md](docs/nito-v4-orchard.md) for the parser and
 indexing rules used by this ElectrumX fork.
 
-## Nito Private RPCs
+## Wallet synchronization
+
+Check `server.features` on each connection. A server advertising
+`nito_scripthash_subscribe_many: 20` accepts up to 20 transparent script
+hashes per `blockchain.nito.scripthash.subscribe_many` call and still sends
+individual notifications. With `nito_orchard_compact_v3: true`, wallets can
+download confirmed actions as packed pages. Both options work independently.
+Older clients can keep using individual subscriptions and v2 ranges.
+
+See the [recommended Nito limits](docs/nito-v4-orchard.md#recommended-nito-session-limits)
+for public servers. All viewing keys and note decryption stay in the wallet.
+
+### Orchard RPCs
 
 - `blockchain.nito.private.v2.get_state`
 - `blockchain.nito.private.v2.get_compact_range`
+- `blockchain.nito.private.v3.get_compact_range`
 - `blockchain.nito.private.v2.get_nullifiers`
 - `blockchain.nito.private.v2.get_witness`
+- `blockchain.nito.private.v2.mempool.subscribe`
+- `blockchain.nito.private.v2.mempool.read`
 - `blockchain.nito.private.get_pools`
 - `blockchain.nito.get_orchard_pools`
 

@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import plyvel
 import pytest
+from aiorpcx import JSONRPCv2
 
+from electrumx.lib.coins import Nito, NitoTestnet
 from electrumx.server import nito_orchard_index as index
 from electrumx.server.db import DB
 from electrumx.server.nito_private import PrivateAction
@@ -116,6 +118,44 @@ def test_limits_and_indivisible_block(store, monkeypatch):
         index.read_compact_range_v3(store, 1, 1, tip)
 
 
+def test_wire_size_and_block_limit(store):
+    tip = seed(store, [0] * 1001 + [50] * 30)
+    start = 0
+    while True:
+        page = index.read_compact_range_v3(store, start, 1000, tip)
+        assert 1 <= page['count'] <= 1000
+        if not start:
+            assert page['count'] == 1000
+        wire = JSONRPCv2.response_message(dict(page, last_header='0' * 160), 'a' * 64)
+        assert len(wire) <= 330 * 1024
+        compare(store, page)
+        start = page['next_height']
+        if not page['more']:
+            break
+    assert start == 1031
+
+
+@pytest.mark.parametrize('height,field,value,start', [
+    (0, 'block_hash', '11' * 32, 0),
+    (0, 'previous_block_hash', '00' * 32, 0),
+    (1, 'previous_block_hash', '11' * 32, 0),
+    (1, 'previous_block_hash', '11' * 32, 1),
+    (1, 'block_hash', 'invalid', 1),
+    (1, 'orchard_root', '22' * 32, 1),
+    (2, 'orchard_root', '22' * 32, 2),
+    (2, 'block_hash', '33' * 32, 2),
+])
+def test_reject_inconsistent_checkpoints_without_changing_v2(store, height, field, value, start):
+    tip = seed(store, [1, 0, 1])
+    key = index.BLOCK + index.pack_u32(height)
+    block = json.loads(store.get(key))
+    block[field] = value
+    store.put(key, index.encode(block))
+    with pytest.raises(ValueError):
+        index.read_compact_range_v3(store, start, 3, tip)
+    assert index.read_compact_range(store, start, 3, tip)['api_version'] == 2
+
+
 @pytest.mark.parametrize('bad', [
     None, b'short',
     index.serialize_action(replace(action(0, 0, 0), ephemeral_key=bytes(86)))[:234],
@@ -136,6 +176,30 @@ def test_reject_incomplete_or_inconsistent_action(store, bad):
 
 
 LIBRARY = os.environ.get('NITO_ORCHARD_LIBRARY')
+
+
+@pytest.mark.skipif(not LIBRARY, reason='pinned native Orchard library required')
+@pytest.mark.parametrize('coin,activation', [(Nito, 1_165_432), (NitoTestnet, 0)])
+def test_first_active_block_matches_v2_on_both_networks(store, coin, activation, monkeypatch):
+    # Local index fixtures. The server obtains the actual boundary from Core.
+    monkeypatch.setenv('NITO_ORCHARD_LIBRARY', LIBRARY)
+    genesis = coin.GENESIS_HASH
+    checkpoint = index.initialize_index(store, activation, None, coin.NET, genesis)
+    assert checkpoint['height'] == activation - 1
+    assert not index.read_compact_range_v3(store, activation, 1, None)['blocks']
+    if activation:
+        with pytest.raises(ValueError, match='precedes'):
+            index.read_compact_range_v3(store, activation - 1, 1, None)
+    base = bytes(range(32)) if activation else None
+    tip = 'cd' * 32 if activation else genesis
+    blocks = [(activation, bytes.fromhex(tip)[::-1], [action(activation, 0, 0)])]
+    with store.write_batch() as batch:
+        index.write_private_index(store, batch, blocks, [], activation,
+                                  coin.NET, genesis, activation, base)
+    page = index.read_compact_range_v3(store, activation, 1000, tip)
+    assert page['activation_height'] == activation and page['count'] == 1
+    assert page['blocks'][0]['previous_block_hash'] == (base[::-1].hex() if base else None)
+    compare(store, page)
 
 
 @pytest.mark.skipif(not LIBRARY, reason='pinned native Orchard library required')

@@ -44,10 +44,36 @@ share the transparent address HRP but are different chains. Default Signet is
 covered by the network definition; a custom challenge requires separate trust
 configuration. Do not expose Core RPC or ElectrumX administrative RPC publicly.
 
-Suggested bounded configuration: `CACHE_MB=256`, `MAX_SEND=2000000`,
-`MAX_RECV=1000000`, `INITIAL_CONCURRENT=4`, `REQUEST_TIMEOUT=30`,
-`RAYON_NUM_THREADS=2`, `ANON_LOGS=1`. Apply connection and bandwidth quotas at
-the listener/reverse proxy. The server never generates Orchard proofs.
+### Recommended Nito session limits
+
+For a public Nito server, start with these environment settings and measure
+the effect on your hardware. The ElectrumX defaults remain unchanged.
+
+```ini
+COST_SOFT_LIMIT=3000
+COST_HARD_LIMIT=10000
+REQUEST_SLEEP=1000
+INITIAL_CONCURRENT=10
+BANDWIDTH_UNIT_COST=5000
+```
+
+The higher soft threshold and shorter maximum delay reduce throttling when
+several wallets share a subnet or reconnect in quick succession. As the
+effective cost rises from 3,000 to 10,000 points, the server reduces
+concurrency from ten requests toward zero and adds up to 1,000 ms of delay
+per request. The hard limit still disconnects overloaded sessions. Transport
+traffic costs one point per 5,000 bytes. Each script lookup retains its own
+cost. A packed page costs 1.25 points plus 0.01 per returned block and one
+point per 100,000 Base64 characters, in addition to transport charges.
+
+Expect higher peak CPU use when many clients start together. Monitor memory,
+CPU, RPC latency, queued work and disconnects. On constrained hosts, reduce
+concurrency or restore the default soft threshold of 1,000 and maximum delay
+of 2,500 ms. Keep connection and bandwidth limits at the network edge,
+especially when a reverse proxy hides client addresses from subnet grouping.
+For example, set `CACHE_MB=256`, `MAX_SEND=2000000`, `MAX_RECV=1000000`,
+`REQUEST_TIMEOUT=30`, `RAYON_NUM_THREADS=2` and `ANON_LOGS=1` as resources
+permit. The server never generates Orchard proofs.
 
 ## Wire format and byte order
 
@@ -95,7 +121,7 @@ without loss (for example, into BigInt using a lossless parser).
 
 When the confirmed Orchard index is available, responses to `get_state`,
 `get_compact_range`, `get_nullifiers` and `get_witness` include
-`api_version=2`, `network`, `genesis_hash`,
+`api_version=2`, `network`, `genesis_hash`, `activation_height`,
 `height`, `block_hash`, `previous_block_hash`, `action_count`, `orchard_root`,
 `tree="orchard"`, `hash="sinsemilla"`, `depth=32`,
 `commitment_encoding="raw-le"`, and `available=true`. These identify one
@@ -147,6 +173,15 @@ each connection using `server.features` after checking the genesis hash. Clients
 can continue using the v2 methods and ordinary script subscriptions. Upgrading
 requires neither reindexing nor a consensus change.
 
+The feature flags describe server support. Read `v2.get_state` to check index
+availability and synchronization before requesting a range. With a
+transparent-only Core, grouped subscriptions still work. With Orchard
+available, use the activation height reported by Core through ElectrumX.
+Testnet starts at genesis, with a null parent. On Mainnet the first active
+block is 1,165,432 and its parent is the checkpoint at 1,165,431. A wallet
+may wait for another confirmation before scanning, but it must include the
+activation block. Never infer the start height from the server version.
+
 ### Download confirmed Orchard actions
 
 When `nito_orchard_compact_v3` is true, use
@@ -160,11 +195,16 @@ When `nito_orchard_compact_v3` is true, use
 3. Expect the v2 range fields with `api_version` equal to 3, plus `last_header`.
    The server reads this 80-byte header from its header store and supplies 160
    hex characters. Verify its reversed double-SHA256 digest against the final
-   block hash on this page. Keep the independent initial and final tip checks.
+   block hash on this page. The server checks checkpoint continuity and
+   verifies the terminal header hash and parent. It rechecks the indexed tip
+   after reading the header. Keep the independent initial and final tip checks.
 4. Verify continuity and process every block. Advance to `next_height`, never
    by the requested count. Each page contains at least one complete block,
-   up to 2,000 actions, and a JSON result of at most 330 KiB to allow room for
-   the RPC envelope. A request past the tip or a block that cannot fit fails.
+   up to 2,000 actions, and a JSON result of at most 330 KiB. Use a single
+   request with a short numeric ID. The server budgets 128 bytes for its
+   JSON-RPC envelope within that limit. Batch framing and unusually long IDs
+   are subject to the transport's separate `MAX_SEND` limit.
+   A request past the tip or a block that cannot fit fails.
    Never interpret an error as an empty block.
 5. On a changed tip, read fresh state and verify the last accepted checkpoint
    before reusing it. Reject inconsistent data. Only an unsupported method
@@ -199,7 +239,8 @@ an array of 1 to 20 distinct lowercase hex script hashes. Each is 64 characters.
 The result is an array of objects with `scripthash` and `status` in input order.
 The status is the usual 64-character hexadecimal history digest or explicit
 JSON null for an unused address. Reject missing, repeated or misplaced rows.
-Malformed input and conflicting internal keys are rejected before lookup.
+The server validates the entire list before lookup. It rechecks each internal
+key before installing the watch to catch conflicts with concurrent calls.
 
 Install listeners before the call. A completed address may receive an ordinary
 `blockchain.scripthash.subscribe` notification before the rest of the batch
@@ -207,7 +248,10 @@ finishes. Preserve that update. If a later read fails, some watches may already
 be active and the failed call establishes no empty addresses. Reconcile on
 retry. Resubscribe on reconnect. Each lookup retains its normal resource cost.
 Server-side work within a batch is sequential. Clients should bound in-flight
-batches to two. The server sees the same transparent script hashes as before.
+batches to two. Remove individual watches with `blockchain.scripthash.unsubscribe`
+where supported by the negotiated protocol. Grouping makes it easier for the
+server to associate transparent scripts in a request. Orchard scanning and
+decryption stay local and require no disclosure of viewing keys.
 
 ## Persistence and migration
 

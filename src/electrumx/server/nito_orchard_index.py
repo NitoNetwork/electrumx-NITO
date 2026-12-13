@@ -5,6 +5,7 @@ most 32 hashes; rollback deletes a suffix, without rebuilding chain history.
 Readers must hold the DB private lock for the duration of a response.
 """
 import json
+import re
 from base64 import b64encode
 from dataclasses import replace
 from struct import Struct
@@ -26,9 +27,10 @@ REPAIR_DONE = b'OD'
 SCHEMA = b'2'
 MAX_BLOCKS = 1000
 MAX_ACTIONS = 2000
-# Leave the RPC envelope below ElectrumX's minimum 350,000-byte MAX_SEND.
 MAX_COMPACT_PAGE_BYTES = 330 * 1024
+RPC_ENVELOPE_BYTES = 128  # Single response with a conventional client ID.
 COMPACT_ACTION = Struct('<BI32s32s32s32s52s')
+HASH_HEX = re.compile('[0-9a-f]{64}')
 INDEX_PREFIXES = (ACTION_PREFIX, NULLIFIER_PREFIX, COMMITMENT_PREFIX, BLOCK, NODE)
 
 
@@ -299,15 +301,24 @@ def read_compact_range(storage, start_height, count, expected_tip=None):
                 more=next_height <= state['height'], blocks=blocks)
 
 
-def _checkpoint(storage, height):
+def _checkpoint(storage, height, *, activation_base=False):
     raw = storage.get(BLOCK + pack_u32(height))
     if raw is None:
+        if activation_base:  # Older indexes may omit the empty checkpoint.
+            return None
         raise ValueError('missing private block checkpoint')
     block = json.loads(raw)
     if (not isinstance(block, dict) or type(block.get('height')) is not int
             or block['height'] != height or type(block.get('action_count')) is not int
-            or not 0 <= block['action_count'] <= 2**32):
+            or not 0 <= block['action_count'] <= 2**32
+            or (activation_base and block['action_count'] != 0)):
         raise ValueError('invalid private block checkpoint')
+    for field in ('block_hash', 'orchard_root', 'previous_block_hash'):
+        if field == 'previous_block_hash' and (not height or activation_base):
+            if field not in block or block[field] is not None:
+                raise ValueError('invalid private checkpoint parent')
+        elif not isinstance(block.get(field), str) or not HASH_HEX.fullmatch(block[field]):
+            raise ValueError('invalid private checkpoint hash')
     return block
 
 
@@ -342,24 +353,37 @@ def read_compact_range_v3(storage, start_height, count, expected_tip):
     # Upper bound with JSON spaces, the terminal header added by the session,
     # and the longest possible count, next_height and more for this request.
     remaining = MAX_COMPACT_PAGE_BYTES - len(json.dumps(dict(page, last_header='0' * 160)))
-    # The tree starts empty, including when a legacy index has no persisted
-    # pre-activation checkpoint. Never assume an empty tree on later pages.
-    first = (0 if start_height == state.get('activation_height', 0)
-             else _checkpoint(storage, start_height - 1)['action_count'])
+    envelope = RPC_ENVELOPE_BYTES
+    previous = None
+    if start_height and start_height < end:
+        previous = _checkpoint(storage, start_height - 1,
+                               activation_base=start_height == state.get('activation_height', 0))
+    first = previous['action_count'] if previous else 0
     position = first
     for height in range(start_height, end):
         block = _checkpoint(storage, height)
         total = block['action_count']
-        if (total < position or total > state['action_count']
-                or height == state['height'] and total != state['action_count']):
+        if total < position or total > state['action_count']:
             raise ValueError('inconsistent private action count')
+        if ((height == 0 and block['block_hash'] != state['genesis_hash'])
+                or (previous and block['previous_block_hash'] != previous['block_hash'])):
+            raise ValueError('disconnected private checkpoint')
+        if previous and total == position and block['orchard_root'] != previous['orchard_root']:
+            raise ValueError('Orchard root changed without actions')
+        if height == state['height'] and any(block[k] != state.get(k) for k in (
+                'block_hash', 'previous_block_hash', 'action_count', 'orchard_root')):
+            raise ValueError('private checkpoint disagrees with indexed tip')
         # A cumulative checkpoint gives the exact Base64 length before any
         # action reads. Never start reading a block that cannot fit.
         nbytes = (total - position) * COMPACT_ACTION.size
         size = len(json.dumps(dict(block, actions=''))) + 4 * ((nbytes + 2) // 3)
+        # aiorpcX omits spaces after each colon and comma. Use only these
+        # guaranteed savings for the envelope, retaining the original page
+        # boundaries once the blocks already cover that overhead.
+        envelope = max(0, envelope - (2 * len(block) + 1))
         if blocks:
             size += 2  # ", " between blocks
-        if total - first > MAX_ACTIONS or size > remaining:
+        if total - first > MAX_ACTIONS or size + envelope > remaining:
             if not blocks:
                 raise ValueError('block exceeds compact response limit')
             break
@@ -367,6 +391,7 @@ def read_compact_range_v3(storage, start_height, count, expected_tip):
         blocks.append(block)
         remaining -= size
         position = total
+        previous = block
     next_height = start_height + len(blocks)
     page.update(count=len(blocks), next_height=next_height, more=next_height <= state['height'])
     return page

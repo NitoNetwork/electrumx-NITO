@@ -357,9 +357,11 @@ raise them.
   to process it.  Factors include whether the request uses bitcoind, how much bandwidth
   it uses, and how hard it hits the databases.
 
-  To set a base for the units, a :func:`blockchain.scripthash.subscribe` subscription to
-  an address with a history of 2 or fewer transactions is costed at :const:`1.0` before
-  considering the bandwidth consumed.  :func:`server.ping` is costed at :const:`0.1`.
+  An empty :func:`blockchain.scripthash.subscribe` lookup costs :const:`0.2`
+  points on a history cache hit and :const:`0.3` on a miss, before bandwidth
+  charges.  History and status hashing can add further costs.  A grouped
+  Nito subscription charges each script separately.  :func:`server.ping`
+  costs :const:`0.1` points.
 
   As the total cost of a session goes over the soft limit, its requests start to be
   throttled in two ways.  First, the number of requests for that session that the server

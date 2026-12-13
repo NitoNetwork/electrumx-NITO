@@ -1101,6 +1101,9 @@ class ElectrumX(SessionBase):
         return self.session_mgr.extra_cost(self)
 
     def on_disconnect_due_to_excessive_session_cost(self):
+        if self.anon_logs:
+            self.logger.info('closing session over resource limit')
+            return
         remote_addr = self.remote_address()
         ip_addr = remote_addr.host if remote_addr else None
         groups = self.session_mgr.sessions[self]
@@ -1244,9 +1247,12 @@ class ElectrumX(SessionBase):
                 for utxo in utxos
                 if (utxo.tx_hash, utxo.tx_pos) not in spends]
 
-    async def hashX_subscribe(self, hashX, alias):
+    async def hashX_subscribe(self, hashX, alias, *, reject_conflicts=False):
         # Store the subscription only after address_status succeeds
         result = await self.address_status(hashX)
+        # Another request may have installed a watch during the lookup.
+        if reject_conflicts and self.hashX_subs.get(hashX, alias) != alias:
+            raise RPCError(BAD_REQUEST, 'conflicting script hash')
         self.hashX_subs[hashX] = alias
         return result
 
@@ -1350,7 +1356,7 @@ class ElectrumX(SessionBase):
         # Each successful read starts sending ordinary notifications immediately.
         result = []
         for key, alias in watches.items():
-            status = await self.hashX_subscribe(key, alias)
+            status = await self.hashX_subscribe(key, alias, reject_conflicts=True)
             result.append({'scripthash': alias, 'status': status})
         return result
 
@@ -1759,12 +1765,18 @@ class ElectrumX(SessionBase):
             raise RPCError(BAD_REQUEST, str(e)) from None
         if not page['blocks']:
             raise RPCError(BAD_REQUEST, 'start height exceeds indexed tip')
-        # Charge for the returned range and its header. Transport separately
-        # charges all bytes sent and received, including the packed actions.
-        self.bump_cost(0.25 + 0.01 * page['count'])
+        # Charge for packing even when a JSON-RPC batch exceeds MAX_SEND.
+        # The transport separately charges the actual bytes sent and received.
+        packed_size = sum(len(block['actions']) for block in page['blocks'])
+        self.bump_cost(0.25 + 0.01 * page['count'] + packed_size / 100_000)
         last = page['blocks'][-1]
         header = await self.session_mgr.raw_header(last['height'])
-        if len(header) != 80 or hash_to_hex_str(double_sha256(header)) != last['block_hash']:
+        parent = last['previous_block_hash'] if last['height'] else '00' * 32
+        # Header I/O can yield to a flush or reorg above this page.
+        if (self.db.db_tip != hex_str_to_hash(expected_tip)
+                or self.db.db_height != page['height']
+                or len(header) != 80 or hash_to_hex_str(header[4:36]) != parent
+                or hash_to_hex_str(double_sha256(header)) != last['block_hash']):
             raise RPCError(BAD_REQUEST, 'stale index tip; restart request from get_state')
         page['last_header'] = header.hex()
         return page
