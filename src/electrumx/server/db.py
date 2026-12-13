@@ -668,6 +668,9 @@ class DB:
     async def nito_private_compact_range(self, start_height, count, expected_tip=None):
         return await self._private_read(nito_private.read_compact_range, start_height, count, expected_tip)
 
+    async def nito_private_compact_range_v3(self, start_height, count, expected_tip):
+        return await self._private_read(nito_private.read_compact_range_v3, start_height, count, expected_tip)
+
     async def nito_private_nullifiers(self, nullifiers, expected_tip=None):
         return await self._private_read(nito_private.read_nullifiers, nullifiers, expected_tip)
 

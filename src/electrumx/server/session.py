@@ -13,6 +13,7 @@ import datetime
 import itertools
 import math
 import os
+import re
 import ssl
 import time
 from collections import defaultdict
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 
 BAD_REQUEST = 1
 DAEMON_ERROR = 2
+MAX_NITO_SUBSCRIPTIONS_PER_CALL = 20
 
 
 def scripthash_to_hashX(scripthash):
@@ -1075,6 +1077,10 @@ class ElectrumX(SessionBase):
             'protocol_min': min_str,
             'protocol_max': max_str,
             'genesis_hash': env.coin.GENESIS_HASH,
+            **({
+                'nito_scripthash_subscribe_many': MAX_NITO_SUBSCRIPTIONS_PER_CALL,
+                'nito_orchard_compact_v3': True,
+            } if env.coin.NAME == 'Nito' else {}),
             'hash_function': 'sha256',
             'services': [str(service) for service in env.report_services],
         }
@@ -1323,6 +1329,30 @@ class ElectrumX(SessionBase):
         scripthash: the SHA256 hash of the script to subscribe to'''
         hashX = scripthash_to_hashX(scripthash)
         return await self.hashX_subscribe(hashX, scripthash)
+
+    async def nito_scripthash_subscribe_many(self, scripthashes):
+        '''One bounded round trip, with the same per-address work and notifications.'''
+        if (not isinstance(scripthashes, list)
+                or not 1 <= len(scripthashes) <= MAX_NITO_SUBSCRIPTIONS_PER_CALL):
+            raise RPCError(BAD_REQUEST, 'expected 1 to 20 script hashes')
+        # Validate the entire input before installing watches. The internal
+        # subscription key is shorter than a script hash, so check both.
+        watches = {}
+        for alias in scripthashes:
+            if not isinstance(alias, str) or not re.fullmatch('[0-9a-f]{64}', alias):
+                raise RPCError(BAD_REQUEST, 'invalid script hash')
+            key = scripthash_to_hashX(alias)
+            if key in watches or self.hashX_subs.get(key, alias) != alias:
+                raise RPCError(BAD_REQUEST, 'duplicate or conflicting script hash')
+            watches[key] = alias
+
+        # Do not multiply the connection's task concurrency by the batch size.
+        # Each successful read starts sending ordinary notifications immediately.
+        result = []
+        for key, alias in watches.items():
+            status = await self.hashX_subscribe(key, alias)
+            result.append({'scripthash': alias, 'status': status})
+        return result
 
     async def scripthash_unsubscribe(self, scripthash):
         '''Unsubscribe from a script hash.'''
@@ -1716,6 +1746,29 @@ class ElectrumX(SessionBase):
         except ValueError as e:
             raise RPCError(BAD_REQUEST, str(e)) from None
 
+    async def nito_private_get_compact_range_v3(self, start_height, count, expected_tip):
+        '''Return whole blocks with packed actions and a separately read terminal header.'''
+        if (type(start_height) is not int or not 0 <= start_height <= 0xffffffff
+                or type(count) is not int or not 1 <= count <= 1000
+                or not isinstance(expected_tip, str) or not re.fullmatch('[0-9a-f]{64}', expected_tip)):
+            raise RPCError(BAD_REQUEST, 'invalid compact range or expected tip')
+        self.bump_cost(1.0)
+        try:
+            page = await self.db.nito_private_compact_range_v3(start_height, count, expected_tip)
+        except ValueError as e:
+            raise RPCError(BAD_REQUEST, str(e)) from None
+        if not page['blocks']:
+            raise RPCError(BAD_REQUEST, 'start height exceeds indexed tip')
+        # Charge for the returned range and its header. Transport separately
+        # charges all bytes sent and received, including the packed actions.
+        self.bump_cost(0.25 + 0.01 * page['count'])
+        last = page['blocks'][-1]
+        header = await self.session_mgr.raw_header(last['height'])
+        if len(header) != 80 or hash_to_hex_str(double_sha256(header)) != last['block_hash']:
+            raise RPCError(BAD_REQUEST, 'stale index tip; restart request from get_state')
+        page['last_header'] = header.hex()
+        return page
+
     async def nito_private_get_nullifiers(self, nullifiers, expected_tip=None):
         '''Return spent/unspent status for private nullifiers.'''
         if not isinstance(nullifiers, list):
@@ -1818,6 +1871,10 @@ class ElectrumX(SessionBase):
             'server.ping': self.ping,
             'server.version': self.server_version,
         }
+
+        if self.coin.NAME == 'Nito':
+            handlers['blockchain.nito.scripthash.subscribe_many'] = self.nito_scripthash_subscribe_many
+            handlers['blockchain.nito.private.v3.get_compact_range'] = self.nito_private_get_compact_range_v3
 
         if getattr(self.mempool, 'orchard', None) is not None:
             handlers['blockchain.nito.private.v2.mempool.subscribe'] = self.nito_mempool_subscribe

@@ -140,6 +140,75 @@ v2 results. The old `private.get_witness` explicitly errors. The obsolete
 `electrumx-compact-cmx-v1` / double-SHA256 proofs are neither served nor accepted
 as Orchard witnesses.
 
+## Compact range v3 and grouped subscriptions
+
+These are independent optional transports on Nito networks. Discover them on
+each connection using `server.features` after checking the genesis hash. Clients
+can continue using the v2 methods and ordinary script subscriptions. Upgrading
+requires neither reindexing nor a consensus change.
+
+### Download confirmed Orchard actions
+
+When `nito_orchard_compact_v3` is true, use
+`blockchain.nito.private.v3.get_compact_range` with three positional parameters.
+
+1. Read the synchronized v2 state. Record the tip hash, height, action count
+   and root. Begin at the activation height or a verified checkpoint's successor.
+2. Send `[start_height, count, expected_tip]`. The height is a nonnegative uint32,
+   count is 1 to 1,000 blocks, and the required tip is the current block hash
+   as 64 lowercase hex characters. It is the same for every page of the snapshot.
+3. Expect the v2 range fields with `api_version` equal to 3, plus `last_header`.
+   The server reads this 80-byte header from its header store and supplies 160
+   hex characters. Verify its reversed double-SHA256 digest against the final
+   block hash on this page. Keep the independent initial and final tip checks.
+4. Verify continuity and process every block. Advance to `next_height`, never
+   by the requested count. Each page contains at least one complete block,
+   up to 2,000 actions, and a JSON result of at most 330 KiB to allow room for
+   the RPC envelope. A request past the tip or a block that cannot fit fails.
+   Never interpret an error as an empty block.
+5. On a changed tip, read fresh state and verify the last accepted checkpoint
+   before reusing it. Reject inconsistent data. Only an unsupported method
+   warrants switching to v2 during a scan.
+
+Each block retains its cumulative `action_count`. The `actions` field is one
+standard padded Base64 string, empty for an empty block. Decode it once. For
+each successive 185-byte record read the following fields in order.
+
+| Offset | Bytes | Field | Encoding |
+| ---: | ---: | --- | --- |
+| 0 | 1 | action_version | 1 |
+| 1 | 4 | commitment_index | Unsigned little-endian position across the whole tree |
+| 5 | 32 | txid | Display order, as in the v2 hexadecimal txid |
+| 37 | 32 | nullifier | Raw bytes |
+| 69 | 32 | cmx | Raw bytes |
+| 101 | 32 | ephemeral_key | Raw bytes |
+| 133 | 52 | compact_ciphertext | Raw bytes |
+
+For example, a cumulative count moving from 40 to 42 requires exactly 370
+decoded bytes, with indices 40 and 41. Reject noncanonical Base64, other
+versions, gaps, incorrect counts, invalid parent hashes or a wrong root.
+The client uses the same local decryption and tree logic as v2. The format
+exposes public chain data only. It never requires wallet keys. The trust
+assumptions in **Client responsibilities and trust** still apply.
+
+### Subscribe to transparent addresses
+
+When `nito_scripthash_subscribe_many` is 20, call
+`blockchain.nito.scripthash.subscribe_many` with one positional argument,
+an array of 1 to 20 distinct lowercase hex script hashes. Each is 64 characters.
+The result is an array of objects with `scripthash` and `status` in input order.
+The status is the usual 64-character hexadecimal history digest or explicit
+JSON null for an unused address. Reject missing, repeated or misplaced rows.
+Malformed input and conflicting internal keys are rejected before lookup.
+
+Install listeners before the call. A completed address may receive an ordinary
+`blockchain.scripthash.subscribe` notification before the rest of the batch
+finishes. Preserve that update. If a later read fails, some watches may already
+be active and the failed call establishes no empty addresses. Reconcile on
+retry. Resubscribe on reconnect. Each lookup retains its normal resource cost.
+Server-side work within a batch is sequential. Clients should bound in-flight
+batches to two. The server sees the same transparent script hashes as before.
+
 ## Persistence and migration
 
 Schema 2 stores all block checkpoints, actions, nullifiers and complete Orchard
